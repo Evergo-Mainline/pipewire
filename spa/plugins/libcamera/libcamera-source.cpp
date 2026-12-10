@@ -4,15 +4,17 @@
 /* SPDX-FileCopyrightText: Copyright © 2021 Wim Taymans <wim.taymans@gmail.com> */
 /* SPDX-License-Identifier: MIT */
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <limits>
 #include <optional>
-#include <span>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <sys/mman.h>
+#include <span>
 
 #include <spa/support/plugin.h>
 #include <spa/support/log.h>
@@ -38,6 +40,7 @@
 
 #include <libcamera/camera.h>
 #include <libcamera/control_ids.h>
+#include <libcamera/property_ids.h>
 #include <libcamera/stream.h>
 #include <libcamera/formats.h>
 #include <libcamera/framebuffer.h>
@@ -464,6 +467,60 @@ int score_size(const Size &a, const Size &b)
 	return x * x + y * y;
 }
 
+/*
+ * Portrait sizes offered when the pipeline rotates a 90/270 degree mounted
+ * sensor (MT6833 evergo, CAMERA-PREVIEW-ROTATION.md).  Every width is a
+ * multiple of 64 so the 256-byte aligned stride of the software ISP carries
+ * no padding, and nothing is smaller than 1152x1536: smaller requests leave
+ * CAMSV with IMGO disabled and corrupt memory.  Do not add entries without
+ * running them under preview first.
+ */
+constexpr std::array<Size, 4> rotated_mount_sizes = {
+	Size(1152, 1536),
+	Size(1152, 2048),
+	Size(1536, 2048),
+	Size(2112, 2816),
+};
+
+bool is_rotated_mount(const struct impl *impl)
+{
+	auto rotation = impl->camera->properties().get(properties::Rotation);
+	if (!rotation)
+		return false;
+
+	int angle = *rotation % 360;
+	return angle == 90 || angle == 270 || angle == -90 || angle == -270;
+}
+
+/*
+ * Return the validated portrait sizes the stream can deliver for
+ * \a format, or nothing if the stream is not a rotated portrait one.
+ */
+std::optional<std::vector<Size>>
+rotated_sizes(const struct impl *impl, const StreamFormats &formats,
+	      const PixelFormat &format)
+{
+	if (!is_rotated_mount(impl))
+		return std::nullopt;
+
+	/*
+	 * Only act when libcamera reports a portrait range, i.e. the pipeline
+	 * really rotates the frames.  Without a rotating ISP the stream is
+	 * landscape and the application is expected to honour the transform.
+	 */
+	SizeRange range = formats.range(format);
+	if (range.max.height <= range.max.width)
+		return std::nullopt;
+
+	std::vector<Size> sizes;
+	for (const Size &s : rotated_mount_sizes) {
+		if (range.contains(s))
+			sizes.push_back(s);
+	}
+
+	return sizes;
+}
+
 [[nodiscard]]
 spa_video_colorimetry
 color_space_to_colorimetry(const libcamera::ColorSpace& colorspace)
@@ -562,11 +619,25 @@ next_fmt:
 		goto next_fmt;
 	}
 
+	const auto rotated = rotated_sizes(impl, formats, format);
 	const auto& sizes = formats.sizes(format);
 	SizeRange sizeRange;
 	Size frameSize;
 
-	if (!sizes.empty() && port->size_index <= sizes.size()) {
+	if (rotated) {
+		/*
+		 * Rotated portrait stream: offer only the validated portrait
+		 * sizes, largest-first preference is left to the application.
+		 * Never fall back to the generic list or the range, which
+		 * contain landscape and unvalidated sizes.
+		 */
+		if (port->size_index >= rotated->size()) {
+			port->size_index = 0;
+			port->fmt_index++;
+			goto next_fmt;
+		}
+		frameSize = (*rotated)[port->size_index];
+	} else if (!sizes.empty() && port->size_index <= sizes.size()) {
 		if (port->size_index == 0) {
 			Size wanted = Size(640, 480);
 			int best = std::numeric_limits<int>::max();
@@ -697,6 +768,22 @@ int spa_libcamera_set_format(struct impl *impl, struct port *port,
 	}
 	StreamConfiguration& streamConfig = impl->config->at(0);
 
+	/*
+	 * On a rotated mount only the validated portrait sizes are safe, any
+	 * other size can leave CAMSV half-initialised and corrupt memory.
+	 * Reject them rather than rewriting the size behind the caller's
+	 * back, which would desynchronise the buffer layout.
+	 */
+	if (const auto rotated = rotated_sizes(impl, streamConfig.formats(), info->pix)) {
+		const Size requested(size->width, size->height);
+
+		if (std::find(rotated->begin(), rotated->end(), requested) == rotated->end()) {
+			spa_log_error(impl->log, "size %ux%u not supported on rotated camera",
+				      size->width, size->height);
+			return -EINVAL;
+		}
+	}
+
 	streamConfig.pixelFormat = info->pix;
 	streamConfig.size.width = size->width;
 	streamConfig.size.height = size->height;
@@ -705,6 +792,18 @@ int spa_libcamera_set_format(struct impl *impl, struct port *port,
 	validation = impl->config->validate();
 	if (validation == CameraConfiguration::Invalid)
 		return -EINVAL;
+
+	/*
+	 * SPA keeps its own copy of the negotiated size and parses the buffers
+	 * with it, so a size adjusted by libcamera would be misread.
+	 */
+	if (streamConfig.size.width != size->width ||
+	    streamConfig.size.height != size->height) {
+		spa_log_error(impl->log, "size %ux%u adjusted to %s by libcamera",
+			      size->width, size->height,
+			      streamConfig.size.toString().c_str());
+		return -EINVAL;
+	}
 
 	if (try_only)
 		return 0;
