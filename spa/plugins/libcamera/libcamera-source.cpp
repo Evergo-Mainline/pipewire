@@ -475,7 +475,15 @@ int score_size(const Size &a, const Size &b)
  * CAMSV with IMGO disabled and corrupt memory.  Do not add entries without
  * running them under preview first.
  */
-constexpr std::array<Size, 5> rotated_mount_sizes = {
+constexpr std::array<Size, 6> rotated_mount_sizes = {
+    /*
+     * The sensor's binned mode: 1920x1080 read at 60 fps, rotated to
+     * portrait.  Four rows are lost to the debayer border, hence 1916.  The
+     * width is not a multiple of 64, so the output stride carries 32 bytes of
+     * padding; that is free here because the ISP input is a full 1920 pixels
+     * wide, and it buys twice the frame rate of every other entry.
+     */
+    Size(1080, 1916),
     Size(1152, 1536),
     Size(1152, 2048),
     Size(1536, 2048),
