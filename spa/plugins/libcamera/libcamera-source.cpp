@@ -475,11 +475,13 @@ int score_size(const Size &a, const Size &b)
  * CAMSV with IMGO disabled and corrupt memory.  Do not add entries without
  * running them under preview first.
  */
-constexpr std::array<Size, 4> rotated_mount_sizes = {
-	Size(1152, 1536),
-	Size(1152, 2048),
-	Size(1536, 2048),
-	Size(2112, 2816),
+constexpr std::array<Size, 5> rotated_mount_sizes = {
+    Size(1152, 1536),
+    Size(1152, 2048),
+    Size(1536, 2048),
+    Size(2112, 2816),
+    /* Still capture: the largest size libcamera accepts on this sensor. */
+    Size(2688, 3584),
 };
 
 bool is_rotated_mount(const struct impl *impl)
